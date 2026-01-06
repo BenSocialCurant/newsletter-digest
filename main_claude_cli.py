@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import html2text
+import mistune
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
@@ -18,8 +19,8 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-# Gmail API scopes
-SCOPES = ['https://www.googleapis.com/auth/gmail.readonly']
+# Gmail API scopes (modify needed to trash processed emails)
+SCOPES = ['https://www.googleapis.com/auth/gmail.modify']
 
 # Configuration
 DAYS_BACK = 1
@@ -77,6 +78,22 @@ def get_newsletters(service, days_back=1):
     except Exception as e:
         print(f"Error fetching messages: {e}")
         return []
+
+
+def trash_emails(service, message_ids):
+    """Move processed emails to trash."""
+    if not message_ids:
+        return 0
+
+    trashed = 0
+    for msg_id in message_ids:
+        try:
+            service.users().messages().trash(userId='me', id=msg_id).execute()
+            trashed += 1
+        except Exception as e:
+            print(f"  Warning: Failed to trash message {msg_id}: {e}")
+
+    return trashed
 
 
 def get_email_content(service, msg_id):
@@ -166,6 +183,29 @@ def clean_sender(sender):
     return sender
 
 
+# Patterns to detect welcome/confirmation emails (filter before LLM call)
+WELCOME_PATTERNS = [
+    r'^welcome\s+to\b',
+    r'^thanks?\s+for\s+(subscribing|signing\s+up)',
+    r'^confirm\s+your\s+.*subscription',
+    r'^you\'?re\s+on\s+the\s+list',
+    r'^action\s+required:\s+confirm',
+    r'^verify\s+your\s+(email|subscription)',
+    r'^please\s+confirm\s+your',
+    r'^subscription\s+confirm',
+    r'^you\s+.{0,10}\s+link\s+in\s+bio',  # "You 🤝 Link in Bio" style
+]
+
+
+def is_welcome_or_confirmation_email(subject):
+    """Return True if email appears to be a welcome/confirmation email."""
+    subject_lower = subject.lower().strip()
+    for pattern in WELCOME_PATTERNS:
+        if re.search(pattern, subject_lower, re.IGNORECASE):
+            return True
+    return False
+
+
 def summarize_with_claude_cli(newsletter_data):
     """Use Claude Code CLI to summarize a newsletter."""
     subject = newsletter_data['subject']
@@ -182,8 +222,8 @@ def summarize_with_claude_cli(newsletter_data):
     if len(body) > max_chars:
         body = body[:max_chars] + "\n\n[Content truncated...]"
 
-    # Build the prompt
-    prompt = f"""Summarize this newsletter for a daily digest. Be specific and use details from the actual content.
+    # Build the prompt - Axios-style Smart Brevity format
+    prompt = f"""Summarize this newsletter using Axios-style Smart Brevity format.
 
 Newsletter: {subject}
 From: {sender}
@@ -193,14 +233,33 @@ Content:
 
 ---
 
-Provide a summary with these sections:
-1. **Overview**: 2-3 sentences on what this newsletter covers
-2. **Main Topics**: Key topics with specific details from the content
-3. **Key Insights**: Important points, statistics, or arguments (use actual details)
-4. **Notable Content**: Interesting stories, quotes, or examples
-5. **Action Items**: Any calls-to-action or announcements
+Write a concise, scannable summary:
 
-IMPORTANT: Only include information actually present in the content above. If this is just a welcome/confirmation email, say so briefly."""
+Start with a 1-2 sentence hook capturing the most newsworthy point.
+
+**Why it matters:** One sentence on significance to the reader.
+
+**The big picture:** 2-3 sentences of context or background.
+
+**Key points:**
+- First key point (one sentence)
+- Second key point (one sentence)
+- Third if needed (one sentence)
+
+**What's next:** Implications or upcoming developments (if applicable).
+
+**Go deeper:** Notable links or resources mentioned (if applicable).
+
+GUIDELINES:
+- Use bold lead-ins exactly as shown above
+- Write flowing prose, not nested bullet lists
+- Include specific names, numbers, and details from the content
+- Skip any section if not applicable (e.g., skip "What's next" if there's no forward-looking content)
+- If this is a welcome/confirmation email with no substantive content, return only: "[Welcome email - skipped]"
+- 150-250 words maximum
+
+At the very end, on a new line, output:
+CATEGORY: [Choose ONE: Politics | Tech | AI/ML | Creator Economy | Finance | Science | Culture | World News | Other]"""
 
     try:
         print(f"  Calling Claude Code CLI...")
@@ -212,17 +271,24 @@ IMPORTANT: Only include information actually present in the content above. If th
 
         try:
             # Call claude with --print flag for non-interactive output
+            # Use haiku model to conserve Pro subscription usage limits
+            # Remove ANTHROPIC_API_KEY from env so claude uses Pro subscription OAuth
+            env = os.environ.copy()
+            env.pop('ANTHROPIC_API_KEY', None)
+
             result = subprocess.run(
-                ['claude', '--print', '-p', prompt],
+                ['/opt/homebrew/bin/claude', '--model', 'haiku', '-p', prompt],
                 capture_output=True,
                 text=True,
-                timeout=120
+                timeout=120,
+                env=env
             )
 
             if result.returncode == 0:
                 return result.stdout.strip()
             else:
-                error_msg = result.stderr.strip() or "Unknown error"
+                # Check stdout too - some errors like "Credit balance is too low" go there
+                error_msg = result.stderr.strip() or result.stdout.strip() or "Unknown error"
                 print(f"  Claude CLI error: {error_msg}")
                 return f"**[Error]**: Claude CLI returned error: {error_msg}"
 
@@ -240,30 +306,72 @@ IMPORTANT: Only include information actually present in the content above. If th
         return f"**[Error]**: {str(e)}"
 
 
+def parse_summary_and_category(response_text):
+    """Extract summary and category from Claude response."""
+    lines = response_text.strip().split('\n')
+    category = "Other"
+
+    # Look for CATEGORY line at the end
+    for i in range(len(lines) - 1, max(len(lines) - 5, -1), -1):
+        if lines[i].strip().upper().startswith('CATEGORY:'):
+            category_raw = lines[i].split(':', 1)[1].strip()
+            # Normalize category
+            category_map = {
+                'politics': 'Politics',
+                'tech': 'Tech',
+                'ai/ml': 'AI/ML',
+                'ai': 'AI/ML',
+                'ml': 'AI/ML',
+                'creator economy': 'Creator Economy',
+                'finance': 'Finance',
+                'science': 'Science',
+                'culture': 'Culture',
+                'world news': 'World News',
+                'other': 'Other',
+            }
+            category = category_map.get(category_raw.lower(), category_raw)
+            # Remove category line from summary
+            lines = lines[:i]
+            break
+
+    return '\n'.join(lines).strip(), category
+
+
 def create_digest(newsletters_with_summaries, date):
-    """Create the final markdown digest."""
+    """Create digest grouped by category."""
+    from collections import defaultdict
+
+    CATEGORY_ORDER = [
+        'Politics', 'World News', 'Tech', 'AI/ML',
+        'Creator Economy', 'Finance', 'Science', 'Culture', 'Other'
+    ]
+
+    # Group newsletters by category
+    categories = defaultdict(list)
+    for item in newsletters_with_summaries:
+        cat = item.get('category', 'Other')
+        categories[cat].append(item)
+
     total_words = sum(len(s['summary'].split()) for s in newsletters_with_summaries)
     read_time = max(1, round(total_words / 200))
 
     digest = f"""# Daily Newsletter Digest
-**Date**: {date.strftime('%A, %B %d, %Y')}
-**Newsletters**: {len(newsletters_with_summaries)}
-**Estimated Read Time**: {read_time} minutes
+**{date.strftime('%A, %B %d, %Y')}** | {len(newsletters_with_summaries)} newsletters | {read_time} min read
 
 ---
 
-## Table of Contents
 """
 
-    for i, item in enumerate(newsletters_with_summaries, 1):
-        digest += f"{i}. [{item['subject']}](#{i}-{item['subject'].lower().replace(' ', '-')})\n"
+    # Build content by category
+    for cat in CATEGORY_ORDER:
+        if cat not in categories or not categories[cat]:
+            continue
 
-    digest += "\n---\n\n"
+        digest += f"# {cat}\n\n"
 
-    for i, item in enumerate(newsletters_with_summaries, 1):
-        digest += f"""## {i}. {item['subject']}
-**From**: {item['sender']}
-**Date**: {item['date']}
+        for item in categories[cat]:
+            digest += f"""## {item['subject']}
+*{item['sender']}*
 
 {item['summary']}
 
@@ -274,8 +382,14 @@ def create_digest(newsletters_with_summaries, date):
     return digest
 
 
+def markdown_to_html(md_content):
+    """Convert markdown to HTML using mistune."""
+    markdown = mistune.create_markdown(escape=False)
+    return markdown(md_content)
+
+
 def send_digest_email(digest_content, date):
-    """Send the digest via email."""
+    """Send the digest via email with proper HTML formatting."""
     import smtplib
     from email.mime.multipart import MIMEMultipart
     from email.mime.text import MIMEText
@@ -290,21 +404,88 @@ def send_digest_email(digest_content, date):
         msg['From'] = EMAIL_FROM
         msg['To'] = EMAIL_TO
 
-        html_content = f"""
-        <html>
-          <head>
-            <style>
-              body {{ font-family: Arial, sans-serif; line-height: 1.6; max-width: 800px; margin: 0 auto; padding: 20px; }}
-              h1 {{ color: #333; border-bottom: 2px solid #333; padding-bottom: 10px; }}
-              h2 {{ color: #555; margin-top: 30px; }}
-              hr {{ border: 1px solid #ddd; margin: 20px 0; }}
-            </style>
-          </head>
-          <body>
-            <div style="white-space: pre-wrap;">{digest_content}</div>
-          </body>
-        </html>
-        """
+        # Convert markdown to HTML
+        html_body = markdown_to_html(digest_content)
+
+        html_content = f"""<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <style>
+    body {{
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+      line-height: 1.6;
+      max-width: 680px;
+      margin: 0 auto;
+      padding: 20px;
+      color: #1a1a1a;
+      background-color: #ffffff;
+    }}
+    h1 {{
+      font-size: 24px;
+      border-bottom: 2px solid #c41200;
+      padding-bottom: 8px;
+      margin-top: 32px;
+      color: #c41200;
+    }}
+    h1:first-child {{
+      color: #1a1a1a;
+      border-bottom-color: #1a1a1a;
+      margin-top: 0;
+    }}
+    h2 {{
+      font-size: 18px;
+      margin-top: 24px;
+      margin-bottom: 8px;
+      color: #333;
+    }}
+    p {{
+      margin: 12px 0;
+    }}
+    /* Axios-style red lead-ins */
+    strong {{
+      color: #1a1a1a;
+    }}
+    p > strong:first-child {{
+      color: #c41200;
+    }}
+    a {{
+      color: #0066cc;
+      text-decoration: none;
+    }}
+    a:hover {{
+      text-decoration: underline;
+    }}
+    ul {{
+      padding-left: 20px;
+      margin: 8px 0;
+    }}
+    li {{
+      margin: 4px 0;
+    }}
+    hr {{
+      border: none;
+      border-top: 1px solid #e0e0e0;
+      margin: 24px 0;
+    }}
+    em {{
+      color: #666;
+      font-style: normal;
+      font-size: 14px;
+    }}
+    blockquote {{
+      border-left: 3px solid #c41200;
+      padding-left: 16px;
+      margin: 16px 0;
+      color: #555;
+    }}
+  </style>
+</head>
+<body>
+  {html_body}
+</body>
+</html>"""
 
         part1 = MIMEText(digest_content, 'plain')
         part2 = MIMEText(html_content, 'html')
@@ -349,6 +530,8 @@ def main(test_mode=False):
 
     # Process each newsletter
     newsletters_with_summaries = []
+    processed_message_ids = []  # Track all processed IDs for cleanup
+    skipped_count = 0
 
     for i, msg in enumerate(messages, 1):
         print(f"\nProcessing newsletter {i}/{len(messages)}...")
@@ -357,20 +540,41 @@ def main(test_mode=False):
         if not email_data:
             continue
 
+        # Track this message as processed (will be trashed after digest sent)
+        processed_message_ids.append(msg['id'])
+
         print(f"  Subject: {email_data['subject'][:60]}...")
         print(f"  From: {clean_sender(email_data['sender'])}")
+
+        # Filter out welcome/confirmation emails before calling LLM
+        if is_welcome_or_confirmation_email(email_data['subject']):
+            print("  [Skipped] Welcome/confirmation email")
+            skipped_count += 1
+            continue
+
         print(f"  Body: {len(email_data['body'])} chars")
 
         # Generate summary using Claude CLI
-        summary = summarize_with_claude_cli(email_data)
+        summary_response = summarize_with_claude_cli(email_data)
+
+        # Parse summary and category
+        summary, category = parse_summary_and_category(summary_response)
+
+        # Skip if Claude identified it as a welcome email
+        if '[welcome email' in summary.lower():
+            print("  [Skipped] Identified as welcome email by Claude")
+            skipped_count += 1
+            continue
 
         newsletters_with_summaries.append({
             'subject': email_data['subject'],
             'sender': clean_sender(email_data['sender']),
             'date': email_data['date'],
-            'summary': summary
+            'summary': summary,
+            'category': category
         })
 
+        print(f"  Category: {category}")
         print("  ✓ Complete")
 
     # Create digest
@@ -385,13 +589,23 @@ def main(test_mode=False):
 
     print(f"\n✓ Digest saved to: {filename}")
     print(f"\nTotal newsletters: {len(newsletters_with_summaries)}")
+    if skipped_count > 0:
+        print(f"Skipped (welcome/confirmation): {skipped_count}")
 
     total_words = sum(len(s['summary'].split()) for s in newsletters_with_summaries)
     read_time = max(1, round(total_words / 200))
     print(f"Estimated read time: {read_time} minutes")
 
     if SEND_EMAIL:
-        send_digest_email(digest, today)
+        email_sent = send_digest_email(digest, today)
+
+        # Trash processed emails after successful send (not in test mode)
+        if email_sent and not test_mode and processed_message_ids:
+            print(f"\nCleaning up {len(processed_message_ids)} processed emails...")
+            trashed = trash_emails(service, processed_message_ids)
+            print(f"✓ Moved {trashed} emails to trash")
+        elif test_mode and processed_message_ids:
+            print(f"\n[Test mode] Would trash {len(processed_message_ids)} emails (skipped)")
 
 
 if __name__ == "__main__":

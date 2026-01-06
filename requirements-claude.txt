@@ -7,3 +7,4 @@ python-dotenv==1.0.0
 tenacity==8.2.2
 beautifulsoup4>=4.12.0
 html2text>=2024.2.26
+mistune>=3.0.0
