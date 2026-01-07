@@ -1,5 +1,8 @@
 #!/bin/bash
 
+# Set PATH for Homebrew binaries (needed for node/claude when run via launchd)
+export PATH="/opt/homebrew/bin:$PATH"
+
 # Navigate to project directory
 cd ~/gmail_llm
 
