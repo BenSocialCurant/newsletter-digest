@@ -4,7 +4,7 @@
 export PATH="/opt/homebrew/bin:$PATH"
 
 # Navigate to project directory
-cd ~/gmail_llm
+cd ~/Claude\ Code/gmail_llm
 
 # Activate virtual environment if you're using one
 # source venv/bin/activate
