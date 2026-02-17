@@ -154,3 +154,7 @@ cython_debug/
 
 credentials.json
 token.json
+
+# Digest output and logs (personal data)
+summary/*.md
+logs/*.log

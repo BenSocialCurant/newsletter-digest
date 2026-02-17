@@ -1,10 +1,11 @@
 #!/bin/bash
 
-# Set PATH for Homebrew binaries (needed for node/claude when run via launchd)
-export PATH="/opt/homebrew/bin:$PATH"
+# Daily Newsletter Digest Runner
+# Update the path below to where you cloned this repo
+PROJECT_DIR="$HOME/gmail_llm"
 
 # Navigate to project directory
-cd ~/Claude\ Code/gmail_llm
+cd "$PROJECT_DIR" || { echo "Project directory not found: $PROJECT_DIR"; exit 1; }
 
 # Check if today's digest already exists (skip if so)
 TODAY=$(date +%Y-%m-%d)
@@ -21,7 +22,7 @@ if [ "$HOUR" -lt 7 ]; then
 fi
 
 # Run the digest script (using Claude Code CLI for summarization)
-/opt/miniconda3/bin/python3 main_claude_cli.py >> logs/digest.log 2>&1
+python3 main_claude_cli.py >> logs/digest.log 2>&1
 
 # Optional: Clean up old digest files (keep last 30 days)
 find summary/ -name "digest-*.md" -type f -mtime +30 -delete

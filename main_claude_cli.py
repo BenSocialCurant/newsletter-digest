@@ -35,6 +35,9 @@ SMTP_SERVER = os.getenv("SMTP_SERVER", "smtp.gmail.com")
 SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
 SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "")
 
+# Trash processed emails after digest is sent (default: false)
+TRASH_AFTER_DIGEST = os.getenv("TRASH_AFTER_DIGEST", "false").lower() == "true"
+
 # Minimum characters needed to consider an email as having real content
 MIN_CONTENT_LENGTH = 200
 
@@ -277,7 +280,7 @@ CATEGORY: [Choose ONE: Politics | Tech | AI/ML | Creator Economy | Finance | Sci
             env.pop('ANTHROPIC_API_KEY', None)
 
             result = subprocess.run(
-                ['/opt/homebrew/bin/claude', '--model', 'haiku', '-p', prompt],
+                ['claude', '--model', 'haiku', '-p', prompt],
                 capture_output=True,
                 text=True,
                 timeout=120,
@@ -599,8 +602,8 @@ def main(test_mode=False):
     if SEND_EMAIL:
         email_sent = send_digest_email(digest, today)
 
-        # Trash processed emails after successful send (not in test mode)
-        if email_sent and not test_mode and processed_message_ids:
+        # Trash processed emails after successful send (if enabled, not in test mode)
+        if email_sent and TRASH_AFTER_DIGEST and not test_mode and processed_message_ids:
             print(f"\nCleaning up {len(processed_message_ids)} processed emails...")
             trashed = trash_emails(service, processed_message_ids)
             print(f"✓ Moved {trashed} emails to trash")
