@@ -79,8 +79,8 @@ Before starting, make sure you have:
    ```
 3. Download the project:
    ```
-   git clone https://github.com/benthecoder/gmail_llm.git
-   cd gmail_llm
+   git clone https://github.com/BenSocialCurant/newsletter-digest.git
+   cd newsletter-digest
    ```
 
 > **Don't have git?**
